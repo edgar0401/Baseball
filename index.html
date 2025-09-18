@@ -1,0 +1,705 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>퍼펙트 히트: 타격 훈련</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Roboto:wght@400;700&display=swap" rel="stylesheet">
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/matter-js/0.18.0/matter.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web/dist/ort.min.js"></script>
+    <style>
+        body {
+            margin: 0;
+            padding: 0;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            height: 100vh;
+            background-color: #1A1A1D;
+            font-family: 'Roboto', 'Arial', sans-serif;
+            overflow: hidden;
+            user-select: none;
+            -webkit-user-select: none;
+            -moz-user-select: none;
+            -ms-user-select: none;
+        }
+        canvas {
+            background-color: #2C2C30;
+            border-radius: 20px;
+            box-shadow: 0 10px 30px rgba(0, 0, 0, 0.4);
+            cursor: none;
+            touch-action: none;
+        }
+        #ui-overlay {
+            position: absolute;
+            top: 20px;
+            left: 50%;
+            transform: translateX(-50%);
+            text-align: center;
+            color: #E0E0E0;
+            font-size: 24px;
+            font-weight: bold;
+            text-shadow: 1px 1px 3px rgba(0,0,0,0.5);
+        }
+        #game-over-screen {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            text-align: center;
+            color: #F5F5F5;
+            display: none;
+            z-index: 10;
+            background: rgba(44, 44, 48, 0.85);
+            padding: 40px;
+            border-radius: 20px;
+            backdrop-filter: blur(5px);
+        }
+        #game-over-screen h1 { font-size: 48px; margin-bottom: 10px; color: #66FCF1; }
+        #game-over-screen p { font-size: 24px; margin-bottom: 30px; }
+        #game-over-screen button {
+            padding: 15px 30px;
+            font-size: 18px;
+            font-weight: bold;
+            color: #1A1A1D;
+            background-color: #66FCF1;
+            border: none;
+            border-radius: 10px;
+            cursor: pointer;
+            transition: transform 0.2s ease, background-color 0.2s ease;
+        }
+        #game-over-screen button:hover { background-color: #45A29E; }
+        #game-over-screen button:active { transform: scale(0.95); }
+        #controls-panel {
+            position: absolute;
+            top: 20px;
+            right: 20px;
+            background: rgba(44, 44, 48, 0.7);
+            padding: 15px;
+            border-radius: 10px;
+            z-index: 5;
+            color: #E0E0E0;
+        }
+        #controls-panel label {
+            font-size: 16px;
+            margin-right: 10px;
+        }
+        #controls-panel select {
+            padding: 8px;
+            font-size: 16px;
+            background-color: #333;
+            color: #E0E0E0;
+            border: 1px solid #555;
+            border-radius: 5px;
+        }
+        #model-status {
+            margin-top: 10px;
+            font-size: 14px;
+            text-align: right;
+        }
+    </style>
+</head>
+<body>
+
+<canvas id="gameCanvas"></canvas>
+<div id="ui-overlay">
+    <div id="score">SCORE: 0</div>
+    <div id="count">STRIKES: 0 | BALLS: 0</div>
+</div>
+<div id="game-over-screen">
+    <h1 id="game-over-title">GAME OVER</h1>
+    <p id="final-score">최종 점수: 0</p>
+    <button onclick="restartGame()">다시 시작</button>
+</div>
+<div id="controls-panel">
+    <div>
+        <label for="game-mode">게임 모드:</label>
+        <select id="game-mode" onchange="changeGameMode()">
+            <option value="USER">사용자</option>
+            <option value="AI">AI</option>
+            <option value="TRAINING">훈련</option>
+        </select>
+    </div>
+    <div id="model-status">Model: Not Loaded</div>
+</div>
+
+<script>
+    // --- Setup ---
+    const canvas = document.getElementById('gameCanvas');
+    const ctx = canvas.getContext('2d');
+    const uiScore = document.getElementById('score');
+    const uiCount = document.getElementById('count');
+    const gameOverScreen = document.getElementById('game-over-screen');
+    const gameOverTitle = document.getElementById('game-over-title');
+    const finalScoreDisplay = document.getElementById('final-score');
+    const modeSelector = document.getElementById('game-mode');
+    const modelStatus = document.getElementById('model-status');
+
+    let isMobile = /Mobi|Android/i.test(navigator.userAgent);
+    let canvasWidth = isMobile ? window.innerWidth * 0.95 : 800;
+    let canvasHeight = isMobile ? window.innerHeight * 0.85 : 600;
+    canvas.width = canvasWidth;
+    canvas.height = canvasHeight;
+    
+    let animationFrameId = null;
+
+    // --- Game Mode Management ---
+    let gameMode = sessionStorage.getItem('gameMode') || 'USER';
+    modeSelector.value = gameMode;
+
+    function changeGameMode() {
+        gameMode = modeSelector.value;
+        sessionStorage.setItem('gameMode', gameMode);
+        if (gameMode === 'TRAINING') {
+            connectWebSocket();
+        } else {
+            if (ws) { ws.close(); ws = null; }
+        }
+        restartGame();
+    }
+
+    // --- WebSocket Interface for RL Training ---
+    let ws = null;
+
+    function connectWebSocket() {
+        if (ws && ws.readyState === WebSocket.OPEN) return;
+        if (ws) { try { ws.close(); } catch(e) {} ws = null; }
+
+        ws = new WebSocket('ws://localhost:8765');
+        ws.onopen = () => console.log('WebSocket connected for TRAINING mode.');
+        ws.onmessage = (event) => {
+            try {
+                const data = JSON.parse(event.data);
+                if (data.command === 'reset') {
+                    resetForTraining();
+                    const response = { observation: getObservation(), reward: 0, done: false };
+                    ws.send(JSON.stringify(response));
+                } else if (data.command === 'action' && Array.isArray(data.action) && data.action.length === 3) {
+                    stepGameForTraining(data.action);
+                }
+            } catch (err) {
+                console.error('WebSocket onmessage error:', err);
+            }
+        };
+        ws.onclose = () => { console.log('WebSocket disconnected.'); ws = null; };
+        ws.onerror = (error) => console.error('WebSocket error:', error);
+    }
+
+    // --- Matter.js Setup ---
+    const { Engine, Bodies, Composite, Body } = Matter;
+    const engine = Engine.create();
+    engine.world.gravity.y = 0;
+
+    // --- Game Variables ---
+    let score = 0, strikes = 0, balls = 0;
+    let isGameOver = false, isRoundOver = false;
+    let reward = 0;
+
+    const bat = {
+        x: canvasWidth / 2, y: canvasHeight - 120, length: 220, barrelRadius: 20,
+        restAngle: -0.45, currentAngle: -0.45, baseAngle: -0.45, body: null,
+        swingActive: false, swingTimer: 0, swingDuration: 320, _hitChecked: false,
+        tipX: 0, tipY: 0
+    };
+    
+    const batArea = {
+        minX: canvasWidth * 0.1, maxX: canvasWidth * 0.9,
+        minY: canvasHeight * 0.1, maxY: canvasHeight - 80
+    };
+
+    const pitchZone = {
+        x: canvasWidth / 2 - 50, y: canvasHeight / 2 - 60,
+        width: 100, height: 120, color: 'rgba(102, 252, 241, 0.1)'
+    };
+    
+    let ball = {
+        depth: 0, baseRadius: 9, isFlying: false, isHittable: false, isHit: false,
+        baseSpeed: 1 / 900, screenX: canvasWidth / 2, screenY: 120, screenRadius: 12,
+        trail: [], startScreenX: canvasWidth / 2, startScreenY: 120,
+        targetScreenX: canvasWidth / 2, targetScreenY: canvasHeight / 2, body: null
+    };
+
+    let particles = [];
+    let hitEffects = [];
+
+    let lastTimestamp = null;
+    let firstPitchDelay = true;
+    let pitchDelayTimer = 0;
+    let desiredTip = { x: bat.x, y: bat.y };
+
+    // --- Helper & Control Functions ---
+    const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+    const lerp = (a, b, t) => a + (b - a) * t;
+    const easeInPow = (t, p = 2.2) => t ** p;
+    const easeOutPow = (t, p = 1.8) => 1 - (1 - t) ** p;
+
+    class Particle {
+        constructor(x, y, vx, vy, life, color) {
+            this.x = x; this.y = y; this.vx = vx; this.vy = vy;
+            this.life = life; this.maxLife = life; this.color = color;
+            this.size = Math.random() * 4 + 2;
+        }
+        update(delta) {
+            this.x += this.vx * delta * 0.1; this.y += this.vy * delta * 0.1;
+            this.vy += 0.2; this.life -= delta;
+            return this.life > 0;
+        }
+        draw(ctx) {
+            const alpha = this.life / this.maxLife;
+            ctx.globalAlpha = alpha; ctx.fillStyle = this.color;
+            ctx.beginPath(); ctx.arc(this.x, this.y, this.size * alpha, 0, Math.PI * 2); ctx.fill();
+        }
+    }
+
+    class HitEffect {
+        constructor(x, y) {
+            this.x = x; this.y = y; this.radius = 5; this.maxRadius = 30;
+            this.life = 300; this.maxLife = this.life;
+        }
+        update(delta) {
+            this.life -= delta;
+            this.radius = 5 + (this.maxRadius - 5) * (1 - this.life / this.maxLife);
+            return this.life > 0;
+        }
+        draw(ctx) {
+            const alpha = this.life / this.maxLife;
+            ctx.globalAlpha = alpha * 0.7;
+            const gradient = ctx.createRadialGradient(this.x, this.y, 0, this.x, this.y, this.radius);
+            gradient.addColorStop(0, 'rgba(255, 215, 0, 1)');
+            gradient.addColorStop(0.7, 'rgba(255, 140, 0, 0.8)');
+            gradient.addColorStop(1, 'rgba(255, 69, 0, 0)');
+            ctx.fillStyle = gradient; ctx.beginPath();
+            ctx.arc(this.x, this.y, this.radius, 0, Math.PI * 2); ctx.fill();
+        }
+    }
+
+    function updateHandleFromPointer() {
+        const tipClamped = {
+            x: clamp(desiredTip.x, 8, canvasWidth - 8),
+            y: clamp(desiredTip.y, 8, canvasHeight - 8)
+        };
+        
+        let handleX = tipClamped.x - Math.cos(bat.restAngle) * bat.length;
+        let handleY = tipClamped.y - Math.sin(bat.restAngle) * bat.length;
+        handleX = clamp(handleX, batArea.minX, batArea.maxX);
+        handleY = clamp(handleY, batArea.minY, batArea.maxY);
+        
+        bat.x = handleX; bat.y = handleY;
+        
+        bat.baseAngle = Math.atan2(tipClamped.y - bat.y, tipClamped.x - bat.x);
+        bat.tipX = bat.x + Math.cos(bat.baseAngle) * bat.length;
+        bat.tipY = bat.y + Math.sin(bat.baseAngle) * bat.length;
+        
+        if (!bat.swingActive) bat.currentAngle = bat.baseAngle;
+        if (bat.body) {
+            Body.setPosition(bat.body, { x: bat.x, y: bat.y });
+            Body.setAngle(bat.body, bat.currentAngle);
+        }
+    }
+
+    // --- User Input Handling ---
+    function handlePointerMove(e) {
+        if (gameMode !== 'USER') return;
+        const rect = canvas.getBoundingClientRect();
+        const clientX = e.touches ? e.touches[0].clientX : e.clientX;
+        const clientY = e.touches ? e.touches[0].clientY : e.clientY;
+        desiredTip.x = clientX - rect.left;
+        desiredTip.y = clientY - rect.top;
+        updateHandleFromPointer();
+        if (e.preventDefault) e.preventDefault();
+    }
+    canvas.addEventListener('mousemove', handlePointerMove);
+    canvas.addEventListener('touchmove', handlePointerMove, { passive: false });
+
+    function handlePointerDown(e) {
+        if (gameMode !== 'USER') return;
+        startSwing();
+        if (e.preventDefault) e.preventDefault();
+    }
+    canvas.addEventListener('mousedown', handlePointerDown);
+    canvas.addEventListener('touchstart', handlePointerDown, { passive: false });
+
+    function startSwing() {
+        if (!bat.swingActive) {
+            bat.swingActive = true;
+            bat.swingTimer = 0;
+            bat._hitChecked = false;
+        }
+    }
+    
+    // --- ONNX Model & AI Logic ---
+    let ortSession = null, isModelReady = false;
+
+    async function loadOnnxModel() {
+        modelStatus.innerText = "Model: Loading...";
+        try {
+            ortSession = await ort.InferenceSession.create('model.onnx');
+            if (ortSession && ortSession.inputNames) {
+                isModelReady = true;
+                modelStatus.innerText = "Model: Loaded";
+                if (gameMode === 'AI') restartGame(); 
+            } else { throw new Error("Model metadata unavailable."); }
+        } catch (e) {
+            console.error("Failed to load ONNX model:", e);
+            modelStatus.innerText = "Model: Failed";
+        }
+    }
+    
+    function applyAction(action) {
+
+
+        desiredTip.x = action[0] * 120.0 + canvasWidth / 2 - 60;
+        desiredTip.y = action[1] * 140.0 + canvasHeight / 2 - 70;
+        
+        if (action[2] >= 0.5 && !bat.swingActive) {
+            startSwing();
+        }
+        
+        updateHandleFromPointer();
+    }
+
+    async function runAILoop() {
+        if (gameMode !== 'AI' || !isModelReady || isGameOver) return;
+
+        try {
+            const obs = getObservation();
+            const input = new ort.Tensor('float32', new Float32Array(obs), [1, obs.length]);
+            const feeds = { [ortSession.inputNames[0]]: input };
+            const results = await ortSession.run(feeds);
+            const rawAction = results[ortSession.outputNames[0]].data;
+
+            // MODIFIED: Rescale action from [-1, 1] to [0, 1]
+            const scaledAction = [
+                (rawAction[0] + 1) / 2, // Rescale x
+                (rawAction[1] + 1) / 2, // Rescale y
+                (rawAction[2] + 1) / 2  // Rescale swing
+            ];
+
+            applyAction(scaledAction);
+            
+            const stepMs = 16.67, steps = 6;
+            for (let i = 0; i < steps; i++) {
+                Engine.update(engine, stepMs);
+                update(stepMs);
+            }
+        } catch (e) { 
+            console.error("AI error:", e);
+        }
+
+        if (!isGameOver) {
+            requestAnimationFrame(runAILoop);
+        }
+    }
+    
+    function gameLoop(timestamp) {
+        if (isGameOver) {
+            animationFrameId = null;
+            return;
+        }
+        
+        if (!lastTimestamp) lastTimestamp = timestamp;
+        const delta = timestamp - lastTimestamp;
+        lastTimestamp = timestamp;
+
+        if (gameMode === 'USER') {
+            Engine.update(engine, delta);
+            update(delta);
+        } else if (gameMode === 'AI') {
+            particles = particles.filter(p => p.update(delta));
+            hitEffects = hitEffects.filter(e => e.update(delta));
+        }
+        
+        draw();
+        
+        animationFrameId = requestAnimationFrame(gameLoop);
+    }
+
+    // --- Core Update Logic ---
+    function update(delta) {
+        // MODIFIED: Stop all updates if the game is over.
+        if (isGameOver) return;
+
+        particles = particles.filter(p => p.update(delta));
+        hitEffects = hitEffects.filter(e => e.update(delta));
+
+        if (pitchDelayTimer > 0) {
+            pitchDelayTimer -= delta;
+            if (pitchDelayTimer <= 0) {
+                pitchDelayTimer = 0;
+                ball.isFlying = true;
+            }
+        }
+
+        if (ball.isFlying) {
+            const velocity = ball.baseSpeed * (1 + 2.0 * easeInPow(ball.depth, 2.0));
+            ball.depth = Math.min(1, ball.depth + velocity * delta);
+            const easeDepth = easeOutPow(ball.depth, 2.4);
+            ball.screenX = lerp(ball.startScreenX, ball.targetScreenX, easeDepth);
+            ball.screenY = lerp(ball.startScreenY, ball.targetScreenY, easeDepth);
+            ball.screenRadius = ball.baseRadius * (1 + easeDepth * 0.2);
+            ball.isHittable = (ball.depth > 0.50 && ball.depth < 0.995);
+
+            if (ball.body) Body.setPosition(ball.body, { x: ball.screenX, y: ball.screenY });
+            
+            if (ball.depth >= 1 && !ball.isHit) {
+                if (isInsidePitchZone(ball.screenX, ball.screenY)) {
+                    strikes++;
+                } else {
+                    balls++;
+                }
+                updateUI(); 
+                checkGameOver(); 
+                // Only reset the pitch if the game is not over
+                if (!isGameOver) {
+                    resetPitch();
+                }
+            }
+        }
+
+        if (bat.swingActive) {
+            bat.swingTimer += delta;
+            const t = bat.swingTimer / bat.swingDuration;
+            const swingEase = Math.sin(Math.min(1, t) * Math.PI);
+            bat.currentAngle = bat.baseAngle - swingEase * 1.8;
+
+            if (!bat._hitChecked && swingEase > 0.5) {
+                bat._hitChecked = true;
+                if (ball.isFlying && ball.isHittable && !ball.isHit) {
+                    if (checkBatHitBall()) {
+                        const quality = 1 - Math.abs(ball.depth - 0.82) / 0.40;
+                        hitBall(clamp(quality, 0, 1));
+                    } else { reward = -0.5; }
+                } else { reward = -0.5; }
+            }
+
+            if (bat.swingTimer >= bat.swingDuration + 160) {
+                bat.swingActive = false;
+                bat.currentAngle = bat.baseAngle;
+            }
+        }
+    }
+
+    function checkBatHitBall() {
+        const hitRadius = 28;
+        const dist = Math.hypot(ball.screenX - bat.tipX, ball.screenY - bat.tipY);
+        return dist < (hitRadius + ball.screenRadius);
+    }
+    
+    // --- Drawing & Visuals ---
+    function draw() {
+        ctx.clearRect(0, 0, canvasWidth, canvasHeight);
+        ctx.fillStyle = pitchZone.color;
+        ctx.strokeStyle = 'rgba(102, 252, 241, 0.3)';
+        ctx.lineWidth = 2;
+        ctx.fillRect(pitchZone.x, pitchZone.y, pitchZone.width, pitchZone.height);
+        ctx.strokeRect(pitchZone.x, pitchZone.y, pitchZone.width, pitchZone.height);
+
+        if (ball.isFlying || ball.isHit) {
+            const g = ctx.createRadialGradient(
+                ball.screenX - ball.screenRadius * 0.3, ball.screenY - ball.screenRadius * 0.3, 
+                ball.screenRadius * 0.1, ball.screenX, ball.screenY, ball.screenRadius);
+            g.addColorStop(0, '#FFFFFF'); 
+            g.addColorStop(0.5, '#FF8A8A'); 
+            g.addColorStop(1, '#D9534F');
+            ctx.fillStyle = g;
+            ctx.beginPath();
+            ctx.arc(ball.screenX, ball.screenY, ball.screenRadius, 0, Math.PI * 2);
+            ctx.fill();
+        }
+
+        ctx.save();
+        ctx.translate(bat.x, bat.y);
+        ctx.rotate(bat.currentAngle);
+        const woodGrad = ctx.createLinearGradient(-bat.length * 0.5, 0, bat.length * 0.5, 0);
+        woodGrad.addColorStop(0, '#8B6B50'); 
+        woodGrad.addColorStop(0.6, '#CBA88A'); 
+        woodGrad.addColorStop(1, '#7A4F2A');
+        ctx.fillStyle = woodGrad;
+        ctx.beginPath();
+        ctx.roundRect(-20, -bat.barrelRadius * 0.7, bat.length, bat.barrelRadius * 1.4, [bat.barrelRadius]);
+        ctx.fill();
+        ctx.restore();
+
+        const hitRadius = 28;
+        ctx.fillStyle = 'rgba(102, 252, 241, 0.25)';
+        ctx.strokeStyle = 'rgba(102, 252, 241, 0.7)';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(bat.tipX, bat.tipY, hitRadius, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+
+        // ctx.fillStyle = 'red';
+        // ctx.beginPath();
+        // ctx.arc(desiredTip.x, desiredTip.y, 8, 0, Math.PI * 2);
+        // ctx.fill();
+        // ctx.globalAlpha = 1;
+
+        particles.forEach(p => p.draw(ctx));
+        hitEffects.forEach(e => e.draw(ctx));
+        ctx.globalAlpha = 1;
+    }
+    
+    // --- Game Logic Functions ---
+    function generatePitch(initial = false) {
+        if (isGameOver || isRoundOver) return;
+        Object.assign(ball, { isFlying: false, isHittable: false, isHit: false, depth: 0, trail: [] });
+        ball.targetScreenX = pitchZone.x + Math.random() * pitchZone.width;
+        ball.targetScreenY = pitchZone.y + Math.random() * pitchZone.height;
+        ball.startScreenX = canvasWidth / 2; ball.startScreenY = 100;
+        ball.baseSpeed = 1 / 750 * lerp(0.9, 1.1, Math.random());
+        
+        if (initial && firstPitchDelay) {
+            pitchDelayTimer = (gameMode === 'TRAINING') ? 10 : 2000;
+            firstPitchDelay = false;
+        } else {
+            ball.isFlying = true; pitchDelayTimer = 0;
+        }
+        
+        ball.screenX = ball.startScreenX; ball.screenY = ball.startScreenY;
+        if (ball.body) Body.setPosition(ball.body, { x: ball.screenX, y: ball.screenY });
+    }
+
+    function hitBall(quality) {
+        if (!ball.isFlying || ball.isHit) return;
+        
+        hitEffects.push(new HitEffect(ball.screenX, ball.screenY));
+        
+        for (let i = 0; i < 30; i++) {
+            const angle = Math.random() * Math.PI * 2;
+            const speed = Math.random() * 5 + 2;
+            const vx = Math.cos(angle) * speed;
+            const vy = Math.sin(angle) * speed - 2;
+            const life = Math.random() * 500 + 300;
+            const colors = ['#FFD700', '#FFA500', '#FF4500', '#FF6347'];
+            const color = colors[Math.floor(Math.random() * colors.length)];
+            particles.push(new Particle(ball.screenX, ball.screenY, vx, vy, life, color));
+        }
+        
+        score++;
+        reward = quality > 0.85 ? 3 : (quality > 0.6 ? 2 : 1);
+        updateUI();
+        strikes = 0; balls = 0;
+        ball.isHit = true; ball.isFlying = false;
+        setTimeout(() => generatePitch(false), gameMode === 'TRAINING' ? 100 : 700);
+    }
+    
+    const isInsidePitchZone = (x, y) => x > pitchZone.x && x < pitchZone.x + pitchZone.width && y > pitchZone.y && y < pitchZone.y + pitchZone.height;
+    
+    function resetPitch() {
+        if (isGameOver || isRoundOver) return;
+        ball.isFlying = false;
+        setTimeout(() => generatePitch(false), gameMode === 'TRAINING' ? 100 : 900);
+    }
+
+    function updateUI() {
+        uiScore.innerText = `SCORE: ${score}`;
+        uiCount.innerText = `STRIKES: ${strikes} | BALLS: ${balls}`;
+    }
+
+    function checkGameOver() {
+        if (strikes >= 3 || balls >= 4) {
+            endGame();
+        }
+    }
+
+    function endGame() {
+        isGameOver = true;
+        finalScoreDisplay.innerText = `최종 점수: ${score}`;
+        if (gameMode !== 'TRAINING') gameOverScreen.style.display = 'block';
+        
+        if (animationFrameId) {
+            cancelAnimationFrame(animationFrameId);
+            animationFrameId = null;
+        }
+    }
+    
+    function restartGame() {
+        if (animationFrameId) {
+            cancelAnimationFrame(animationFrameId);
+            animationFrameId = null;
+        }
+
+        isGameOver = false; isRoundOver = false;
+        gameOverScreen.style.display = 'none';
+        score = 0; strikes = 0; balls = 0; reward = 0;
+        firstPitchDelay = true; pitchDelayTimer = 0;
+        particles = []; hitEffects = [];
+        updateUI();
+        generatePitch(true);
+        lastTimestamp = null;
+        
+        if (gameMode === 'AI' && isModelReady) {
+            runAILoop();
+        }
+        
+        if (gameMode !== 'TRAINING') {
+            animationFrameId = requestAnimationFrame(gameLoop);
+        }
+    }
+
+    // --- RL TRAINING Functions ---
+    function getObservation() {
+        return [
+            (ball.screenX - canvasWidth / 2) / (canvasWidth / 2),
+            (ball.screenY - canvasHeight / 2) / (canvasHeight / 2),
+            ball.depth, ball.screenRadius / 20, ball.baseSpeed * 1000,
+            (bat.tipX - canvasWidth / 2) / (canvasWidth / 2),
+            (bat.tipY - canvasHeight / 2) / (canvasHeight / 2),
+            bat.currentAngle / Math.PI, strikes / 3, balls / 4,
+            ball.isFlying ? 1 : 0, ball.isHittable ? 1 : 0, bat.swingActive ? 1 : 0,
+        ];
+    }
+    
+    function resetForTraining() {
+        isRoundOver = true; isGameOver = false;
+        score = 0; strikes = 0; balls = 0; reward = 0;
+        firstPitchDelay = true;
+        Object.assign(ball, { isFlying: false, isHittable: false, isHit: false, depth: 0, screenX: canvasWidth / 2, screenY: 120 });
+        Object.assign(bat, { x: canvasWidth / 2, y: canvasHeight - 120, currentAngle: bat.restAngle, swingActive: false, swingTimer: 0 });
+        updateHandleFromPointer(); updateUI();
+        if (ball.body) Body.setPosition(ball.body, { x: ball.screenX, y: ball.screenY });
+        isRoundOver = false;
+        generatePitch(true);
+    }
+    
+    function stepGameForTraining(action) {
+        if (isRoundOver) return;
+        reward = 0;
+        applyAction(action);
+        const stepMs = 16.67, steps = 6;
+        for (let i = 0; i < steps; i++) {
+            Engine.update(engine, stepMs);
+            update(stepMs);
+        }
+        if (ws) {
+            const response = { observation: getObservation(), reward, done: isGameOver };
+            try { ws.send(JSON.stringify(response)); } catch (e) { console.warn('WS send failed', e); }
+        }
+        if (isGameOver) resetForTraining();
+    }
+
+    // --- Initialization ---
+    function initializeGame() {
+        bat.body = Bodies.rectangle(bat.x, bat.y, bat.length, bat.barrelRadius, { isStatic: true });
+        ball.body = Bodies.circle(ball.screenX, ball.screenY, ball.screenRadius, { isStatic: true });
+        Composite.add(engine.world, [bat.body, ball.body]);
+        updateHandleFromPointer();
+        loadOnnxModel();
+
+        if (gameMode === 'TRAINING') {
+            connectWebSocket();
+        } else {
+            if (gameMode === 'USER') {
+                restartGame();
+            }
+        }
+    }
+
+    initializeGame();
+</script>
+
+</body>
+</html>
